@@ -8,7 +8,7 @@ import { AlertCircle, ArrowLeft, Check, Eye, Loader2, Save, Share2 } from 'lucid
 import api, { API_URL, errorMessage, tokenStore } from '../api/client.js';
 import Toolbar from '../components/Toolbar.jsx';
 import ShareDialog from '../components/ShareDialog.jsx';
-import { Button, formatDate } from '../components/ui.jsx';
+import { Button, ConfirmDialog, formatDate } from '../components/ui.jsx';
 
 const AUTOSAVE_MS = 1200;
 
@@ -65,29 +65,27 @@ function DocEditor({ doc }) {
   const latest = useRef({ title: doc.title, content: doc.content });
   const saved = useRef({ title: doc.title, content: JSON.stringify(doc.content) });
   const timer = useRef(null);
-  const inflight = useRef(false);
+  const running = useRef(null); // promise of the save loop currently in progress
   const again = useRef(false);
   const retryTimer = useRef(null);
   const failed = useRef(false);
+  const [leaveBlocked, setLeaveBlocked] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const discarded = useRef(false); // user explicitly chose to throw away unsaved changes
 
   const isDirty = () =>
     (latest.current.title.trim() && latest.current.title.trim() !== saved.current.title) ||
     JSON.stringify(latest.current.content) !== saved.current.content;
 
-  const save = useCallback(async () => {
-    if (!canEdit) return;
-    clearTimeout(timer.current);
-    clearTimeout(retryTimer.current);
-    if (inflight.current) { again.current = true; return; }
-
+  // One save attempt. Resolves true when the server has everything (or nothing needed saving), false on failure.
+  const saveOnce = useCallback(async () => {
     const newTitle = latest.current.title.trim();
     const contentStr = JSON.stringify(latest.current.content);
     const patch = {};
     if (newTitle && newTitle !== saved.current.title) patch.title = newTitle;
     if (contentStr !== saved.current.content) patch.content = latest.current.content;
-    if (!Object.keys(patch).length) { setStatus('saved'); return; } // nothing changed → no request
+    if (!Object.keys(patch).length) return true; // nothing changed → no request
 
-    inflight.current = true;
     setStatus('saving');
     try {
       const { data } = await api.patch(`/documents/${doc.id}`, patch);
@@ -95,19 +93,35 @@ function DocEditor({ doc }) {
       setLastSaved(data.document.updatedAt);
       setSaveError('');
       failed.current = false;
+      return true;
     } catch (err) {
-      inflight.current = false;
       setSaveError(errorMessage(err));
       setStatus('error');
       failed.current = true;
       // transient failures retry automatically; 4xx (e.g. access revoked) need user attention
-      if (!err.response) retryTimer.current = setTimeout(save, 8000);
-      return;
+      if (!err.response) retryTimer.current = setTimeout(() => save(), 8000); // eslint-disable-line no-use-before-define
+      return false;
     }
-    inflight.current = false;
-    if (again.current || isDirty()) { again.current = false; return save(); }
-    setStatus('saved');
-  }, [doc.id, canEdit]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [doc.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Saves until the server is up to date. Concurrent calls share one loop (no overlapping writes).
+  // Returns a promise<boolean> so callers (e.g. the Back button) can wait for the real outcome.
+  const save = useCallback(() => {
+    if (!canEdit) return Promise.resolve(true);
+    clearTimeout(timer.current);
+    clearTimeout(retryTimer.current);
+    if (running.current) { again.current = true; return running.current; }
+    running.current = (async () => {
+      let ok;
+      do {
+        again.current = false;
+        ok = await saveOnce();
+      } while (ok && (again.current || isDirty()));
+      if (ok) { setStatus('saved'); setLeaveBlocked(false); }
+      return ok;
+    })().finally(() => { running.current = null; });
+    return running.current;
+  }, [canEdit, saveOnce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const schedule = useCallback(() => {
     if (!canEdit) return;
@@ -132,7 +146,7 @@ function DocEditor({ doc }) {
   // Flush pending edits when leaving the page (route change) or closing/refreshing the tab.
   useEffect(() => {
     const onBeforeUnload = (e) => {
-      if (inflight.current || isDirty() || failed.current) { e.preventDefault(); e.returnValue = ''; }
+      if (running.current || isDirty() || failed.current) { e.preventDefault(); e.returnValue = ''; }
     };
     const onPageHide = () => {
       if (!canEdit || !isDirty()) return;
@@ -154,7 +168,7 @@ function DocEditor({ doc }) {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('keydown', onKey);
       clearTimeout(retryTimer.current);
-      if (isDirty()) save(); // fire-and-forget flush on in-app navigation
+      if (!discarded.current && isDirty()) save(); // fire-and-forget flush on in-app navigation
     };
   }, [save, canEdit, doc.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -167,7 +181,10 @@ function DocEditor({ doc }) {
 
   const back = async (e) => {
     e.preventDefault();
-    if (isDirty()) await save();
+    if (canEdit && (running.current || failed.current || isDirty())) {
+      const ok = await save();
+      if (!ok || isDirty()) { setLeaveBlocked(true); return; } // keep the user (and their unsaved text) here
+    }
     navigate('/');
   };
 
@@ -198,6 +215,14 @@ function DocEditor({ doc }) {
         {canEdit && editor && <Toolbar editor={editor} />}
       </header>
 
+      {leaveBlocked && (
+        <div role="alert" className="flex flex-wrap items-center justify-center gap-3 bg-red-50 px-4 py-2 text-sm text-red-800">
+          <span>Your latest changes couldn’t be saved{saveError ? ` (${saveError})` : ''}, so you’re still on this page. Your text is safe here.</span>
+          <button onClick={() => save()} className="rounded-md bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700">Retry save</button>
+          <button onClick={() => setConfirmDiscard(true)} className="font-medium underline">Leave without saving</button>
+        </div>
+      )}
+
       {!canEdit && (
         <div className="bg-amber-50 px-4 py-2 text-center text-sm text-amber-800" role="note">
           You have view-only access to this document. Ask the owner for edit access to make changes.
@@ -209,6 +234,21 @@ function DocEditor({ doc }) {
           <EditorContent editor={editor} />
         </div>
       </main>
+
+      {confirmDiscard && (
+        <ConfirmDialog
+          title="Discard unsaved changes?"
+          message="Your latest changes have not been saved. If you leave now they will be permanently lost. This cannot be undone."
+          confirmLabel="Discard and leave"
+          onCancel={() => setConfirmDiscard(false)}
+          onConfirm={() => {
+            discarded.current = true;
+            clearTimeout(timer.current);
+            clearTimeout(retryTimer.current);
+            navigate('/');
+          }}
+        />
+      )}
 
       {showShare && <ShareDialog docId={doc.id} onClose={() => setShowShare(false)} />}
     </div>

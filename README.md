@@ -22,7 +22,7 @@ frontend/  src/{api,context,components,pages,test}
 ```
 
 ## Prerequisites
-Node 18+ (developed on Node 22), a MongoDB Atlas database (the app uses the `docspace` database).
+**Node.js 22.12 or newer** (Node 22 LTS recommended; developed on 22.19). This is required by the toolchain: Vite 8 needs `^20.19 || >=22.12` and the backend's Vitest 5 needs `^22.12 || ^24 || >=26`. Check with `node -v`. Also a MongoDB Atlas database (the app uses the `docspace` database).
 
 ## Setup
 ```bash
@@ -39,7 +39,7 @@ npm install
 npm run dev                 # → http://localhost:5173  (Vite proxies /api to localhost:5000)
 ```
 Environment (backend `.env`): `PORT`, `MONGODB_URI`, `JWT_SECRET`, `JWT_EXPIRES_IN` (default 7d), `CLIENT_ORIGIN` (comma-separated allowed CORS origins, default `http://localhost:5173`).
-Frontend (optional): `VITE_API_URL` (defaults to `/api`, i.e. the dev proxy).
+Frontend: `VITE_API_URL` is optional in local development (the dev server proxies `/api` to `localhost:5000`) but **required for production builds** (e.g. `https://<backend>.onrender.com/api`). A production build without it shows an explicit "DocSpace is misconfigured" screen instead of silently calling the wrong URL.
 
 ## Demo accounts (created by `npm run seed`)
 | Name | Email | Password |
@@ -53,7 +53,7 @@ The seed also shares "Welcome to DocSpace" (owner Aman) with Sarah as Viewer.
 ## Tests
 ```bash
 cd backend  && npm test     # 18 tests, in-memory MongoDB (mongodb-memory-server) — never touches Atlas
-cd frontend && npm test     # 5 tests (React Testing Library)
+cd frontend && npm test     # 12 tests (React Testing Library)
 cd frontend && npm run build
 ```
 The first backend run downloads a MongoDB binary for `mongodb-memory-server` (cached afterwards).
